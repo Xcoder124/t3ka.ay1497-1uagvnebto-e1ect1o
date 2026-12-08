@@ -12,7 +12,7 @@ bucket_name = "eboto-immutable-backups"
 # Run: npx wrangler kv namespace create EBOTO_CACHE
 [[kv_namespaces]]
 binding = "EBOTO_CACHE"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "be956af724d8452ea5f1d34934cbae9e"
 
 # Replaces setInterval() background tasks (e.g. QR keyring rotation / cleanup)
 [triggers]
