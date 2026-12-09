@@ -1,4 +1,4 @@
-name = "e-boto-digital-election"
+name = "tsf-sslg-digital-election"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
