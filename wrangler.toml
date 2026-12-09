@@ -2,6 +2,7 @@ name = 't3kaay14971uagvnebtoe1ect1o'
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
+keep_vars = true
 
 # Cloudflare R2 Bucket for 30-day immutable investigative backups
 [[r2_buckets]]
