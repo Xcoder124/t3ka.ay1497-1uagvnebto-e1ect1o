@@ -1,8 +1,8 @@
-import crypto from "node:crypto";
-import { firestoreGet, firestoreList, firestoreSet, rtdbGet, rtdbUpdate } from "../lib/firebase.js";
-import { sanitizeInput } from "../lib/crypto.js";
+import { firestoreGet, firestoreRunQuery, firestoreSet, rtdbGet, rtdbUpdate } from "../lib/firebase.js";
+import { sanitizeInput, toMillis } from "../lib/crypto.js";
 import * as ElectionMgmt from "../lib/election-management.js";
-import { logAdminAction, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
+import { gateMockElectionToggle, logAdminAction, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
+import { buildAssistedDeviceStatusPayload, resolveAssistedDeviceForRequest } from "./whitelist.js";
 
 export async function getUnifiedConfig(env) {
   const [statusDoc, configDoc, rtdbStatus] = await Promise.all([
@@ -15,6 +15,18 @@ export async function getUnifiedConfig(env) {
     configDoc: configDoc || {},
     rtdbStatus: rtdbStatus || {}
   });
+}
+
+async function getActiveSessionCount(env) {
+  const sessions = await rtdbGet(env, "activeSessions").catch(() => ({}));
+  if (!sessions || typeof sessions !== "object") return 0;
+  const now = Date.now();
+  let count = 0;
+  for (const data of Object.values(sessions)) {
+    const startedAt = Number(data?.startedAt || data?.createdAt || data?.lastSeenAt || now);
+    if (now - startedAt <= 15 * 60 * 1000) count++;
+  }
+  return count;
 }
 
 export function registerSettingsRoutes(app) {
@@ -45,18 +57,26 @@ export function registerSettingsRoutes(app) {
     });
   });
 
+  app.get("/assisted-device/status", async (c) => {
+    const session = await resolveAssistedDeviceForRequest(c);
+    if (session) {
+      return c.json(buildAssistedDeviceStatusPayload(session.data, session.expiresAtMs));
+    }
+    return c.json({ active: false });
+  });
+
   app.get("/admin/election/state", requireAuth, requireRole("admin"), async (c) => {
-    const [config, inst, sessions] = await Promise.all([
+    const [config, inst, activeSessionCount] = await Promise.all([
       getUnifiedConfig(c.env),
       firestoreGet(c.env, "settings/institutionProfile"),
-      rtdbGet(c.env, "activeSessions").catch(() => ({}))
+      getActiveSessionCount(c.env)
     ]);
     const nowMs = Date.now();
     const lifecycle = ElectionMgmt.deriveElectionLifecycle(config, nowMs);
     return c.json({
       success: true,
       serverTimeMs: nowMs,
-      activeSessionCount: sessions ? Object.keys(sessions).length : 0,
+      activeSessionCount,
       config,
       lifecycle,
       institutionProfile: inst || {}
@@ -85,15 +105,18 @@ export function registerSettingsRoutes(app) {
     return c.json({ success: true, ...next });
   });
 
-  app.post("/admin/settings/session", requireAuth, requireRole("admin"), verifyCSRF, async (c) => {
+  app.post("/admin/system/status", requireAuth, requireRole("admin"), verifyCSRF, async (c) => {
     const body = await c.req.json().catch(() => ({}));
+    const { isLive, isPaused, isQueue, expectedConfigVersion, reason } = body;
+    if (typeof isLive !== "boolean" && typeof isPaused !== "boolean" && typeof isQueue !== "boolean") {
+      return c.json({ error: "Invalid status values" }, 400);
+    }
     const current = await getUnifiedConfig(c.env);
-    if (body.expectedConfigVersion != null && Number(body.expectedConfigVersion) !== current.configVersion) {
+    if (expectedConfigVersion != null && Number(expectedConfigVersion) !== current.configVersion) {
       return c.json({ error: "Configuration was modified by another administrator.", code: "STALE_CONFIG", currentVersion: current.configVersion }, 409);
     }
-    const sessions = await rtdbGet(c.env, "activeSessions").catch(() => ({}));
-    const activeSessionCount = sessions ? Object.keys(sessions).length : 0;
-    const check = ElectionMgmt.validateOperationalUpdate(current, body, { activeSessionCount, nowMs: Date.now() });
+    const activeSessionCount = await getActiveSessionCount(c.env);
+    const check = ElectionMgmt.validateOperationalUpdate(current, { isLive, isPaused, isQueue }, { activeSessionCount, nowMs: Date.now() });
     if (!check.ok) return c.json({ error: Object.values(check.errors)[0], errors: check.errors }, 400);
 
     const nextVersion = current.configVersion + 1;
@@ -122,8 +145,71 @@ export function registerSettingsRoutes(app) {
         configVersion: nextVersion
       })
     ]);
+    await logAdminAction(c, "UPDATE_SYSTEM_STATUS", { reason: sanitizeInput(reason || "") });
+    return c.json({ success: true, message: "System status updated", configVersion: nextVersion, operational: nextConfig.operational, lifecycle });
+  });
+
+  app.post("/admin/settings/session", requireAuth, requireRole("admin"), verifyCSRF, gateMockElectionToggle, async (c) => {
+    const body = c.get("parsedBody") || (await c.req.json().catch(() => ({})));
+    const current = await getUnifiedConfig(c.env);
+    if (body.expectedConfigVersion != null && Number(body.expectedConfigVersion) !== current.configVersion) {
+      return c.json({ error: "Configuration was modified by another administrator.", code: "STALE_CONFIG", currentVersion: current.configVersion }, 409);
+    }
+    const resolvedTimeLimit = body.votingTimeLimitMinutes !== undefined
+      ? body.votingTimeLimitMinutes
+      : (body.voterTime !== undefined && body.voterTime !== "" ? Number(body.voterTime) : undefined);
+
+    const activeSessionCount = await getActiveSessionCount(c.env);
+    const check = ElectionMgmt.validateOperationalUpdate(
+      current,
+      {
+        isLive: body.isLive,
+        isPaused: body.isPaused,
+        isQueue: body.isQueue,
+        isMockElection: body.isMockElection,
+        activeGrade: body.activeGrade,
+        gradeSessions: body.gradeSessions,
+        votingTimeLimitMinutes: resolvedTimeLimit
+      },
+      { activeSessionCount, nowMs: Date.now() }
+    );
+    if (!check.ok) return c.json({ error: Object.values(check.errors)[0], errors: check.errors }, 400);
+
+    const nextVersion = current.configVersion + 1;
+    const nextConfig = { ...current, operational: check.nextOperational, configVersion: nextVersion };
+    const lifecycle = ElectionMgmt.deriveElectionLifecycle(nextConfig, Date.now());
+    const u = c.get("user");
+
+    await Promise.all([
+      firestoreSet(c.env, "settings/electionStatus", {
+        configVersion: nextVersion,
+        electionId: nextConfig.electionId,
+        timezone: nextConfig.timezone,
+        isPaused: nextConfig.operational.isPaused === true,
+        activeGrade: nextConfig.operational.activeGrade,
+        gradeSessions: nextConfig.operational.gradeSessions,
+        votingTimeLimitMinutes: nextConfig.operational.votingTimeLimitMinutes,
+        schedule: nextConfig.schedule,
+        updatedBy: u?.email || "admin"
+      }),
+      firestoreSet(c.env, "settings/config", { voterTimeoutMinutes: nextConfig.operational.votingTimeLimitMinutes }),
+      rtdbUpdate(c.env, "status", {
+        isLive: nextConfig.operational.isLive === true,
+        isPaused: nextConfig.operational.isPaused === true,
+        isQueue: nextConfig.operational.isQueue === true,
+        isMockElection: nextConfig.operational.isMockElection === true,
+        lifecycleState: lifecycle.state,
+        configVersion: nextVersion
+      })
+    ]);
     await logAdminAction(c, "SET_ELECTION_OPERATIONAL_STATE", { reason: sanitizeInput(body.reason || "") });
-    return c.json({ success: true, configVersion: nextVersion, operational: nextConfig.operational, lifecycle, ...nextConfig.operational });
+    return c.json({
+      success: true,
+      configVersion: nextVersion,
+      operational: nextConfig.operational,
+      lifecycle,
+      ...nextConfig.operational
+    });
   });
 
   app.post("/admin/settings/schedule", requireAuth, requireRole("admin"), verifyCSRF, async (c) => {
@@ -144,9 +230,27 @@ export function registerSettingsRoutes(app) {
   });
 
   app.get("/admin/election/audit", requireAuth, requireRole("admin"), async (c) => {
-    const logs = await firestoreList(c.env, "admin_audit");
-    logs.sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
-    return c.json({ success: true, logs: logs.slice(0, 30) });
+    const logs = await firestoreRunQuery(c.env, "admin_audit", {
+      orderBy: [["createdAtMs", "DESCENDING"]],
+      limit: 30
+    }).catch(async () => {
+      return firestoreRunQuery(c.env, "admin_audit", {
+        orderBy: [["createdAt", "DESCENDING"]],
+        limit: 30
+      });
+    });
+    const out = logs.map((d) => {
+      const ms = toMillis(d.createdAtMs || d.createdAt);
+      return {
+        id: d._docId,
+        action: d.action || "UNKNOWN",
+        adminEmail: d.adminEmail || "system",
+        electionId: d.electionId || null,
+        reason: d.reason || null,
+        createdAt: ms ? new Date(ms).toISOString() : null
+      };
+    });
+    return c.json({ success: true, logs: out });
   });
 
   app.post("/admin/strict-protocols/settings", requireAuth, requireRole("admin"), verifyCSRF, async (c) => {
@@ -158,5 +262,10 @@ export function registerSettingsRoutes(app) {
     return c.json({ success: true, maxDevices: n });
   });
 
-  app.get("/assisted-device/status", (c) => c.json({ active: false }));
+  app.all("/admin/settings/submission-timer", (c) =>
+    c.json({ error: "Not implemented on this server.", code: "NOT_IMPLEMENTED", delivered: false }, 501)
+  );
+  app.all("/admin/activate-queue", (c) =>
+    c.json({ error: "Not implemented on this server.", code: "NOT_IMPLEMENTED", delivered: false }, 501)
+  );
 }

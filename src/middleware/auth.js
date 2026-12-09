@@ -1,11 +1,22 @@
 import { getCookie } from "hono/cookie";
 import { firestoreAdd, firestoreGet, firestoreSet, verifyJwtHS256 } from "../lib/firebase.js";
-import { timingSafeEqualString } from "../lib/crypto.js";
+import { deriveSubkey, normalizeClientIp, timingSafeEqualString } from "../lib/crypto.js";
 
 const PORTAL_ROLES = ["admin", "superadmin", "election_officer", "adviser", "advisor", "encoder"];
+const QR_SCAN_ASSIGNED_ROLES = new Set(["superadmin", "super", "admin", "election_officer", "adviser", "advisor"]);
+
+export function isRoleAssignedToQrScanner(role, explicitFlag) {
+  if (explicitFlag === false) return false;
+  if (explicitFlag === true) return true;
+  return QR_SCAN_ASSIGNED_ROLES.has(String(role || "").trim().toLowerCase());
+}
 
 export function getClientIp(c) {
-  return c.req.header("cf-connecting-ip") || c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "Unknown";
+  return normalizeClientIp(
+    c.req.header("cf-connecting-ip") ||
+    c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+    ""
+  );
 }
 
 export async function isJtiRevoked(env, jti) {
@@ -47,13 +58,59 @@ export function requireRole(role) {
   return async (c, next) => {
     const user = c.get("user");
     const userRole = String(user?.role || "").toLowerCase();
+    if (user?.roleExpiresAt && Date.now() > Number(user.roleExpiresAt)) {
+      return c.json({ error: "Administrator access has expired." }, 403);
+    }
     const ok =
       userRole === role ||
       (role === "admin" && (userRole === "superadmin" || user?.admin === true)) ||
       (role === "portal_staff" && PORTAL_ROLES.includes(userRole));
-    if (!user || !ok) return c.json({ error: "Forbidden: Insufficient privileges" }, 403);
+    if (!user || !ok) {
+      await logSecurityEvent(c, "UNAUTHORIZED_ACCESS", { requiredRole: role, userRole, userEmail: user?.email });
+      return c.json({ error: "Forbidden: Insufficient privileges" }, 403);
+    }
     await next();
   };
+}
+
+export async function requireSuperAdmin(c, next) {
+  const user = c.get("user");
+  const role = String(user?.role || "").toLowerCase();
+  if (!user || !(role === "superadmin" || role === "super")) {
+    await logSecurityEvent(c, "UNAUTHORIZED_SUPERADMIN_ACCESS", { userRole: role || "none", path: c.req.path });
+    return c.json({ error: "Forbidden: Super Admin only." }, 403);
+  }
+  await next();
+}
+
+export async function requireSuperReauth(c, next) {
+  const user = c.get("user");
+  if (String(user?.role || "").toLowerCase() !== "superadmin") {
+    return c.json({ error: "Only Super Admins can perform this action." }, 403);
+  }
+  const proof = c.req.header("x-reauth-token") || "";
+  if (!proof) {
+    return c.json({ error: "Password confirmation required." }, 403);
+  }
+  try {
+    const reauthKey = deriveSubkey(c.env.JWT_SECRET, "admin-reauth").toString("hex");
+    const d = await verifyJwtHS256(String(proof), reauthKey);
+    if (d.purpose !== "admin_reauth" || d.uid !== user.uid || d.sid !== user.jti) {
+      throw new Error("proof mismatch");
+    }
+    await next();
+  } catch {
+    return c.json({ error: "Password confirmation expired. Please confirm your password again." }, 403);
+  }
+}
+
+export async function gateMockElectionToggle(c, next) {
+  const body = c.get("parsedBody") || (await c.req.json().catch(() => ({})));
+  c.set("parsedBody", body);
+  if (body && typeof body.isMockElection === "boolean") {
+    return requireSuperReauth(c, next);
+  }
+  await next();
 }
 
 export async function verifyCSRF(c, next) {
@@ -70,7 +127,32 @@ export async function requireAdminKey(c, next) {
   const key = c.req.header("x-admin-key") || "";
   const isKeyValid = key && c.env.ADMIN_KEY && timingSafeEqualString(String(key), String(c.env.ADMIN_KEY));
   const isSuper = String(user?.role || "").toLowerCase() === "superadmin" || user?.admin === true;
-  if (!isKeyValid && !isSuper) return c.json({ error: "Forbidden: Invalid admin key or insufficient role privileges." }, 403);
+  if (!isKeyValid && !isSuper) {
+    await logSecurityEvent(c, "ADMIN_KEY_FAILED", { hasKey: !!key, path: c.req.path });
+    return c.json({ error: "Forbidden: Invalid admin key or insufficient role privileges." }, 403);
+  }
+  await next();
+}
+
+function originOf(val) {
+  if (!val) return null;
+  try { return new URL(val).origin; } catch { return null; }
+}
+
+export async function requireAIService(c, next) {
+  const key = c.req.header("x-ai-service-key") || "";
+  if (!key || !c.env.AI_SERVICE_KEY || !timingSafeEqualString(String(key), String(c.env.AI_SERVICE_KEY))) {
+    return c.json({ error: "Invalid or missing AI Service key" }, 401);
+  }
+  const rawOrigins = c.env.ALLOWED_AI_ORIGINS || c.env.ALLOWED_ORIGINS || "";
+  const allowedSet = new Set(
+    String(rawOrigins).split(",").map((o) => originOf(o.trim())).filter(Boolean)
+  );
+  const reqOrigin = originOf(c.req.header("origin")) || originOf(c.req.header("referer"));
+  if (c.env.NODE_ENV === "production" && allowedSet.size > 0 && (!reqOrigin || !allowedSet.has(reqOrigin))) {
+    return c.json({ error: "Forbidden: Invalid origin" }, 403);
+  }
+  c.set("user", { uid: "AI_SERVICE", role: "ai_service", isAIService: true });
   await next();
 }
 
@@ -82,12 +164,15 @@ export async function isAdminRequest(c) {
     const d = await verifyJwtHS256(token, c.env.JWT_SECRET);
     if (!d.jti || (await isJtiRevoked(c.env, d.jti))) return false;
     return d.role === "admin" || d.role === "superadmin" || d.admin === true;
-  } catch { return false; }
+  } catch {
+    return false;
+  }
 }
 
 export async function checkRateLimitKV(env, key, maxHits, windowSeconds) {
   if (!env.EBOTO_CACHE) return { limited: false };
-  const k = `rl:${key}`;
+  const bucket = Math.floor(Date.now() / (windowSeconds * 1000));
+  const k = `rl:${key}:${bucket}`;
   const cur = Number((await env.EBOTO_CACHE.get(k)) || 0);
   if (cur >= maxHits) return { limited: true, count: cur };
   await env.EBOTO_CACHE.put(k, String(cur + 1), { expirationTtl: windowSeconds });
@@ -104,7 +189,8 @@ export async function logAdminAction(c, action, meta = {}) {
       path: c.req.path,
       method: c.req.method,
       ip: getClientIp(c),
-      meta,
+      userAgent: c.req.header("user-agent") || null,
+      meta: meta && typeof meta === "object" ? meta : { value: meta },
       createdAtMs: Date.now()
     });
   } catch {}
@@ -117,7 +203,7 @@ export async function logSecurityEvent(c, type, meta = {}) {
       ip: getClientIp(c),
       userAgent: c.req.header("user-agent") || "Unknown",
       timestampMs: Date.now(),
-      meta
+      meta: meta && typeof meta === "object" ? meta : { value: meta }
     });
   } catch {}
 }
