@@ -18,11 +18,14 @@ function b64urlDecode(str) {
 }
 
 function pemToArrayBuffer(pem) {
-  const clean = String(pem || "")
+  const raw = String(pem || "").trim().replace(/^["']|["']$/g, "");
+  if (!raw) throw new Error("FIREBASE_PRIVATE_KEY is missing or empty");
+  const clean = raw
     .replace(/\\n/g, "\n")
-    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
-    .replace(/-----END PRIVATE KEY-----/g, "")
-    .replace(/\s+/g, "");
+    .replace(/-----BEGIN [A-Z ]+-----/g, "")
+    .replace(/-----END [A-Z ]+-----/g, "")
+    .replace(/[^A-Za-z0-9+/=]/g, "");
+  if (!clean) throw new Error("FIREBASE_PRIVATE_KEY contains no valid base64 key data");
   const bin = atob(clean);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -411,6 +414,41 @@ export function buildDeleteWrite(env, docPath, currentDocument = null) {
   return write;
 }
 
+const FIRESTORE_OP_MAP = {
+  "==": "EQUAL",
+  "=": "EQUAL",
+  "!=": "NOT_EQUAL",
+  "<": "LESS_THAN",
+  "<=": "LESS_THAN_OR_EQUAL",
+  ">": "GREATER_THAN",
+  ">=": "GREATER_THAN_OR_EQUAL",
+  "array-contains": "ARRAY_CONTAINS",
+  "in": "IN",
+  "not-in": "NOT_IN",
+  "array-contains-any": "ARRAY_CONTAINS_ANY"
+};
+
+function buildFieldFilter(clause) {
+  const fieldPath = Array.isArray(clause) ? clause[0] : clause.field;
+  const rawOp = Array.isArray(clause) ? clause[1] : clause.op;
+  const val = Array.isArray(clause) ? clause[2] : clause.value;
+  const op = FIRESTORE_OP_MAP[String(rawOp || "").toLowerCase()] || String(rawOp || "EQUAL");
+  return {
+    fieldFilter: { field: { fieldPath }, op, value: toFirestoreValue(val) }
+  };
+}
+
+function buildWhereClause(where = []) {
+  if (!Array.isArray(where) || where.length === 0) return undefined;
+  if (where.length === 1) return buildFieldFilter(where[0]);
+  return {
+    compositeFilter: {
+      op: "AND",
+      filters: where.map(buildFieldFilter)
+    }
+  };
+}
+
 export async function firestoreRunQuery(env, collectionId, { where = [], orderBy = [], limit = null, startAfter = null, parentPath = "" } = {}) {
   const token = await getGoogleAccessToken(env);
   const parent = parentPath
@@ -419,26 +457,14 @@ export async function firestoreRunQuery(env, collectionId, { where = [], orderBy
   const structuredQuery = {
     from: [{ collectionId }]
   };
-  if (where.length === 1) {
-    const [fieldPath, op, val] = where[0];
-    structuredQuery.where = {
-      fieldFilter: { field: { fieldPath }, op, value: toFirestoreValue(val) }
-    };
-  } else if (where.length > 1) {
-    structuredQuery.where = {
-      compositeFilter: {
-        op: "AND",
-        filters: where.map(([fieldPath, op, val]) => ({
-          fieldFilter: { field: { fieldPath }, op, value: toFirestoreValue(val) }
-        }))
-      }
-    };
-  }
+  const whereClause = buildWhereClause(where);
+  if (whereClause) structuredQuery.where = whereClause;
   if (orderBy.length > 0) {
-    structuredQuery.orderBy = orderBy.map(([fieldPath, direction = "ASCENDING"]) => ({
-      field: { fieldPath },
-      direction
-    }));
+    structuredQuery.orderBy = orderBy.map((o) => {
+      const fieldPath = Array.isArray(o) ? o[0] : o.field;
+      const direction = (Array.isArray(o) ? o[1] : o.direction) || "ASCENDING";
+      return { field: { fieldPath }, direction };
+    });
   }
   if (startAfter && Array.isArray(startAfter)) {
     structuredQuery.startAt = { values: startAfter.map(toFirestoreValue), before: false };
@@ -458,19 +484,8 @@ export async function firestoreRunQuery(env, collectionId, { where = [], orderBy
 export async function firestoreCount(env, collectionId, where = []) {
   const token = await getGoogleAccessToken(env);
   const structuredQuery = { from: [{ collectionId }] };
-  if (where.length === 1) {
-    const [fieldPath, op, val] = where[0];
-    structuredQuery.where = { fieldFilter: { field: { fieldPath }, op, value: toFirestoreValue(val) } };
-  } else if (where.length > 1) {
-    structuredQuery.where = {
-      compositeFilter: {
-        op: "AND",
-        filters: where.map(([fieldPath, op, val]) => ({
-          fieldFilter: { field: { fieldPath }, op, value: toFirestoreValue(val) }
-        }))
-      }
-    };
-  }
+  const whereClause = buildWhereClause(where);
+  if (whereClause) structuredQuery.where = whereClause;
   const res = await fetch(`${firestoreBase(env)}:runAggregationQuery`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
