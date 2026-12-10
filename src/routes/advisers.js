@@ -1,4 +1,5 @@
 import { firestoreAdd, firestoreDelete, firestoreList, rtdbGet } from "../lib/firebase.js";
+import { getVoterRoster } from "./voters.js";
 import { sanitizeInput } from "../lib/crypto.js";
 import { logAdminAction, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
 
@@ -12,7 +13,7 @@ export function registerAdviserRoutes(app) {
   app.get("/admin/advisers", requireAuth, requireRole("admin"), async (c) => {
     const [advisersRaw, voters, liveStatus] = await Promise.all([
       firestoreList(c.env, "room_advisers"),
-      firestoreList(c.env, "voters"),
+      getVoterRoster(c.env).then((r) => r.voters || []),
       rtdbGet(c.env, "voterStatus").catch(() => ({}))
     ]);
     const stats = Object.create(null);

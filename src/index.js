@@ -10,6 +10,7 @@ import { registerAdviserRoutes } from "./routes/advisers.js";
 import { registerBackupRoutes } from "./routes/backups.js";
 import { registerAiRoutes } from "./routes/ai.js";
 import { registerDiagnosticsRoutes, recordWorkerTelemetry } from "./routes/diagnostics.js";
+import { runWithRouteContext } from "./lib/cache.js";
 import { registerWhitelistRoutes } from "./routes/whitelist.js";
 import { getQrKeyring, registerQrRoutes } from "./routes/qr.js";
 import {
@@ -61,7 +62,7 @@ app.use("*", async (c, next) => {
 
 app.use("*", async (c, next) => {
   const start = Date.now();
-  await next();
+  await runWithRouteContext(c.req.path, () => next());
   recordWorkerTelemetry(c.req.path, c.res?.status || 200, Date.now() - start);
 });
 

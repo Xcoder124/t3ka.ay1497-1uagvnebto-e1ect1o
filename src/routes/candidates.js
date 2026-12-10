@@ -3,6 +3,7 @@ import { hashCandidateId, sanitizeInput } from "../lib/crypto.js";
 import { clearResolvedAlerts, createAlert } from "../lib/alerts.js";
 import { r2GetJson, r2PutJson } from "../lib/r2.js";
 import { logAdminAction, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
+import { invalidateCache, memo } from "../lib/cache.js";
 
 const ALL_POSITIONS = ["president", "vp", "secretary", "treasurer", "auditor", "pio", "protocol", "rep7", "rep8", "rep9", "rep10", "rep11", "rep12"];
 const MULTI_POSITIONS = ["rep7", "rep8", "rep9", "rep10", "rep11", "rep12"];
@@ -24,14 +25,16 @@ const MOCK_CANDIDATES = [
 ];
 
 export async function getPublishedCandidatesPayload(env) {
-  if (env.EBOTO_CACHE) {
-    const kv = await env.EBOTO_CACHE.get("candidates_static", "json").catch(() => null);
-    if (kv?.payload) return kv;
-  }
-  const r2 = await r2GetJson(env, "public/candidates_static.json").catch(() => null);
-  if (r2?.payload) return r2;
-  const doc = await firestoreGet(env, "app_config/candidates_static");
-  return doc || { payload: {}, lastUpdated: null };
+  return memo("candidates:static", 60_000, async () => {
+    if (env.EBOTO_CACHE) {
+      const kv = await env.EBOTO_CACHE.get("candidates_static", "json").catch(() => null);
+      if (kv?.payload) return kv;
+    }
+    const r2 = await r2GetJson(env, "public/candidates_static.json").catch(() => null);
+    if (r2?.payload) return r2;
+    const doc = await firestoreGet(env, "app_config/candidates_static");
+    return doc || { payload: {}, lastUpdated: null };
+  });
 }
 
 export function registerCandidateRoutes(app) {
@@ -41,7 +44,7 @@ export function registerCandidateRoutes(app) {
     const showAll = c.req.query("all") === "1";
     let activeOrg = String(c.req.query("organization") || "").trim();
     if (!showAll && !activeOrg) {
-      const inst = await firestoreGet(c.env, "settings/institutionProfile").catch(() => null);
+      const inst = await memo("config:institutionProfile", 60_000, () => firestoreGet(c.env, "settings/institutionProfile")).catch(() => null);
       activeOrg = String(inst?.profile?.orgName || "").trim();
     }
     const orgLower = activeOrg.toLowerCase();

@@ -1,4 +1,5 @@
-import { firestoreAdd, firestoreCommit, firestoreGet, firestoreRunQuery, firestoreSet, buildSetWrite } from "./firebase.js";
+import { firestoreAdd, firestoreCommit, firestoreGet, firestoreRunQuery, firestoreSet, buildSetWrite, rtdbSet } from "./firebase.js";
+import { invalidateCache, memo } from "./cache.js";
 import { toMillis } from "./crypto.js";
 
 export const ALERT_FIX_INSTRUCTIONS = {
@@ -57,6 +58,21 @@ export const ALERT_FIX_INSTRUCTIONS = {
   }
 };
 
+
+async function pushActiveAlertsToRtdb(env) {
+  try {
+    invalidateCache("alerts:");
+    const active = await getActiveAlerts(env, { bypassCache: true });
+    await rtdbSet(env, "alerts/active", {
+      items: active,
+      totalActive: active.length,
+      updatedAtMs: Date.now()
+    });
+  } catch (e) {
+    console.warn("[ALERT] RTDB push failed:", e?.message);
+  }
+}
+
 export async function createAlert(env, type, level, title, message, meta = {}, expiresInMs = null) {
   try {
     const now = Date.now();
@@ -78,6 +94,7 @@ export async function createAlert(env, type, level, title, message, meta = {}, e
     };
     if (expiresInMs) alertData.expiresAtMs = now + expiresInMs;
     await firestoreSet(env, `system_alerts/${encodeURIComponent(type)}`, alertData, false);
+    await pushActiveAlertsToRtdb(env);
     return type;
   } catch (e) {
     console.error("[ALERT] createAlert failed:", e.message);
@@ -101,6 +118,7 @@ export async function clearResolvedAlerts(env, type) {
       })
     );
     await firestoreCommit(env, writes);
+    await pushActiveAlertsToRtdb(env);
     return docs.length;
   } catch (e) {
     console.error("[ALERT] clearResolvedAlerts failed:", e.message);
@@ -108,20 +126,40 @@ export async function clearResolvedAlerts(env, type) {
   }
 }
 
-export async function getActiveAlerts(env) {
-  const docs = await firestoreRunQuery(env, "system_alerts", {
-    where: [["active", "==", true]],
-    limit: 50
-  });
-  const priority = { critical: 4, major: 3, minor: 2, normal: 1 };
-  return docs
-    .map((d) => ({ ...d, id: d._docId }))
-    .sort((a, b) => {
-      const pDiff = (priority[b.level] || 0) - (priority[a.level] || 0);
-      if (pDiff !== 0) return pDiff;
-      return (toMillis(b.createdAtMs || b.createdAt) || 0) - (toMillis(a.createdAtMs || a.createdAt) || 0);
-    })
-    .slice(0, 20);
+export async function getActiveAlerts(env, { bypassCache = false } = {}) {
+  return memo("alerts:active", 30_000, async () => {
+    const docs = await firestoreRunQuery(env, "system_alerts", {
+      where: [["active", "==", true]],
+      limit: 50
+    });
+    const priority = { critical: 4, major: 3, minor: 2, normal: 1 };
+    return docs
+      .map((d) => ({ ...d, id: d._docId }))
+      .sort((a, b) => {
+        const pDiff = (priority[b.level] || 0) - (priority[a.level] || 0);
+        if (pDiff !== 0) return pDiff;
+        return (toMillis(b.createdAtMs || b.createdAt) || 0) - (toMillis(a.createdAtMs || a.createdAt) || 0);
+      })
+      .slice(0, 20);
+  }, { bypass: bypassCache });
+}
+
+export async function getAlertLogs(env, limit = 50, { bypassCache = false } = {}) {
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 50));
+  return memo(`alerts:logs:${safeLimit}`, 30_000, async () => {
+    let list;
+    try {
+      list = await firestoreRunQuery(env, "alert_logs", {
+        orderBy: [["loggedAtMs", "DESCENDING"]],
+        limit: safeLimit
+      });
+    } catch {
+      // Fallback if composite/field index is missing: still strictly bounded by limit!
+      list = await firestoreRunQuery(env, "alert_logs", { limit: safeLimit });
+    }
+    list.sort((a, b) => toMillis(b.dismissedAtMs || b.loggedAtMs || b.loggedAt || b.createdAt) - toMillis(a.dismissedAtMs || a.loggedAtMs || a.loggedAt || a.createdAt));
+    return list.slice(0, safeLimit).map((a) => ({ ...a, id: a._docId }));
+  }, { bypass: bypassCache });
 }
 
 export async function dismissAlert(env, alertId, adminId = "system", actorRole = "system") {
@@ -146,6 +184,7 @@ export async function dismissAlert(env, alertId, adminId = "system", actorRole =
       dismissedBy: adminId
     })
   ]);
+  await pushActiveAlertsToRtdb(env);
   return { success: true };
 }
 
@@ -156,6 +195,7 @@ export async function acknowledgeAlert(env, alertId) {
     acknowledged: true,
     acknowledgedAtMs: Date.now()
   });
+  await pushActiveAlertsToRtdb(env);
   return { success: true };
 }
 

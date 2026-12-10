@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { setCookie } from "hono/cookie";
 import {
   buildDeleteWrite,
+  firestoreCount,
   buildSetWrite,
   firestoreAdd,
   firestoreCommit,
@@ -37,12 +38,60 @@ import {
   verifyCaptcha
 } from "../lib/crypto.js";
 import * as ElectionMgmt from "../lib/election-management.js";
+import { getCacheMeta, invalidateCache, memo, setCacheValue } from "../lib/cache.js";
 import { getUnifiedConfig } from "./settings.js";
 import { extractFacultyDeviceNumber, getSharedPcDeviceLimit, resolveAssistedDeviceForRequest } from "./whitelist.js";
 import { checkRateLimitKV, getClientIp, logAdminAction, logSecurityEvent, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
 
 const QUEUE_MAX_ACTIVE = 70;
 const SHARD_COUNT = 64;
+
+const ROSTER_TTL_MS = 6 * 60 * 60 * 1000; // 6-hour TTL per Section 11
+
+function toCompactRosterEntry(v) {
+  return {
+    _docId: v._docId,
+    lvnLast4: v.lvnLast4 || (v.lvn ? String(v.lvn).slice(-4) : "????"),
+    name: v.name || "",
+    grade: v.grade || "",
+    section: v.section || "",
+    codeHash: v.codeHash || null,
+    hasVoted: v.hasVoted === true,
+    integrityStatus: v.integrityStatus || null,
+    votingStatus: v.votingStatus || null,
+    addedAt: v.addedAt || null
+  };
+}
+
+export async function rebuildVoterRoster(env) {
+  const allVoters = await firestoreList(env, "voters");
+  const voters = allVoters.map(toCompactRosterEntry);
+  const updatedAtMs = Date.now();
+  const doc = { voters, count: voters.length, updatedAtMs };
+  try {
+    const serialized = JSON.stringify(doc);
+    if (serialized.length < 900_000) {
+      await firestoreSet(env, "aggregates/voter_roster", doc, false);
+    }
+  } catch (e) {
+    console.warn("[ROSTER] Failed to persist voter_roster:", e?.message);
+  }
+  setCacheValue("voters:roster", doc, ROSTER_TTL_MS);
+  return doc;
+}
+
+export async function getVoterRoster(env, { bypassCache = false } = {}) {
+  return memo("voters:roster", ROSTER_TTL_MS, async () => {
+    if (!bypassCache) {
+      const doc = await firestoreGet(env, "aggregates/voter_roster").catch(() => null);
+      if (doc && Array.isArray(doc.voters)) {
+        return doc;
+      }
+    }
+    return rebuildVoterRoster(env);
+  }, { bypass: bypassCache, scaleWithBudget: false });
+}
+
 
 export async function getOrGenerateCode(env, type, key) {
   const doc = (await firestoreGet(env, "settings/meta_registry")) || {};
@@ -260,10 +309,13 @@ export function registerVoterRoutes(app) {
   });
 
   app.get("/admin/voters", requireAuth, requireRole("admin"), async (c) => {
-    const [allVoters, liveStatus] = await Promise.all([
-      firestoreList(c.env, "voters"),
+    const bypass = c.req.query("refresh") === "1";
+    const [roster, liveStatus] = await Promise.all([
+      getVoterRoster(c.env, { bypassCache: bypass }),
       rtdbGet(c.env, "voterStatus").catch(() => ({}))
     ]);
+    const allVoters = roster.voters || [];
+    const rosterMeta = getCacheMeta("voters:roster");
     const page = Math.max(1, parseInt(c.req.query("page") || "1", 10));
     const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "50", 10)));
     const gradeFilter = sanitizeInput(c.req.query("grade") || "ALL");
@@ -306,21 +358,36 @@ export function registerVoterRoutes(app) {
     return c.json({
       voters,
       pagination: { page: safePage, limit, total, totalPages, hasNext: safePage < totalPages, hasPrev: safePage > 1 },
-      cacheAge: new Date().toISOString()
+      cacheAge: roster.updatedAtMs ? new Date(roster.updatedAtMs).toISOString() : new Date().toISOString(),
+      rosterUpdatedAtMs: roster.updatedAtMs || Date.now(),
+      cacheAgeMs: rosterMeta.ageMs ?? 0
     });
   });
 
   app.post("/admin/voters/cache-refresh", requireAuth, requireRole("admin"), verifyCSRF, async (c) => {
-    const voters = await firestoreList(c.env, "voters");
-    await logAdminAction(c, "VOTER_CACHE_REFRESH", { count: voters.length });
-    return c.json({ success: true, count: voters.length, cachedAt: new Date().toISOString() });
+    invalidateCache("voters:roster");
+    const [roster, liveCount] = await Promise.all([
+      rebuildVoterRoster(c.env),
+      firestoreCount(c.env, "voters").catch(() => null)
+    ]);
+    const countMatch = liveCount === null ? null : liveCount === roster.count;
+    await logAdminAction(c, "VOTER_CACHE_REFRESH", { count: roster.count, liveCount, countMatch });
+    return c.json({
+      success: true,
+      count: roster.count,
+      liveCount,
+      countMatch,
+      cachedAt: new Date(roster.updatedAtMs).toISOString(),
+      updatedAtMs: roster.updatedAtMs
+    });
   });
 
   app.get("/api/admin/voters/validation", requireAuth, requireRole("admin"), async (c) => {
-    const [voters, liveStatus] = await Promise.all([
-      firestoreList(c.env, "voters"),
+    const [roster, liveStatus] = await Promise.all([
+      getVoterRoster(c.env),
       rtdbGet(c.env, "voterStatus").catch(() => ({}))
     ]);
+    const voters = roster.voters || [];
     const norm = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
     const byName = new Map();
     const incomplete = [];
@@ -395,7 +462,7 @@ export function registerVoterRoutes(app) {
     const [sectionData, gradePrefix, existingVoters] = await Promise.all([
       getOrGenerateCode(c.env, "section_data", sectionKey),
       getOrGenerateCode(c.env, "grade_prefix", targetGrade),
-      firestoreList(c.env, "voters")
+      getVoterRoster(c.env).then((r) => r.voters || [])
     ]);
 
     const accessCode = sectionData.access_code;
@@ -448,6 +515,8 @@ export function registerVoterRoutes(app) {
     }
 
     await firestoreCommit(c.env, writes);
+    invalidateCache("voters:roster");
+    c.executionCtx.waitUntil(rebuildVoterRoster(c.env).catch(() => {}));
     await logAdminAction(c, "VOTERS_UPSERT", { grade: targetGrade, section, added, updated });
     return c.json({ success: true, message: `Processed ${names.length}. Promoted/Updated: ${updated}, New: ${added}`, accessCode });
   });
@@ -481,6 +550,8 @@ export function registerVoterRoutes(app) {
       return c.json({ error: "Cannot remove a voter that has already voted." }, 409);
     }
     await Promise.all([firestoreDelete(c.env, `voters/${docId}`), rtdbRemove(c.env, `voterStatus/${docId}`).catch(() => {})]);
+    invalidateCache("voters:roster");
+    c.executionCtx.waitUntil(rebuildVoterRoster(c.env).catch(() => {}));
     await logAdminAction(c, "VOTER_DELETE", { voterId: docId, voterName: v.name || "Unknown" });
     return c.json({ success: true });
   });
@@ -568,6 +639,10 @@ export function registerVoterRoutes(app) {
 
     await firestoreCommit(c.env, writes);
     await rtdbSet(c.env, `voterStatus/${docId}`, { hasVoted: false, isMissed: false, integrityStatus: "PENDING", updatedAt: coarseMillis() });
+    invalidateCache("voters:roster");
+    invalidateCache("dashboard:");
+    invalidateCache("receipts:");
+    c.executionCtx.waitUntil(rebuildVoterRoster(c.env).catch(() => {}));
     await logAdminAction(c, "VOTER_RESET", { voterId: docId, ballotRevoked: revoked });
     return c.json({ success: true, ballotRevoked: revoked });
   });
@@ -645,6 +720,8 @@ export function registerVoterRoutes(app) {
       correctedBy: u?.email || "admin",
       createdAtMs: Date.now()
     });
+    invalidateCache("voters:roster");
+    c.executionCtx.waitUntil(rebuildVoterRoster(c.env).catch(() => {}));
     return c.json({ success: true, voterId: docId, oldName: v.name || "", newName: cleanName });
   });
 

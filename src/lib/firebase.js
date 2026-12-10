@@ -1,3 +1,4 @@
+import { recordFirestoreRead } from "./cache.js";
 // Zero-dependency Firebase REST + Web Crypto helper for Cloudflare Workers
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -285,7 +286,9 @@ export async function firestoreList(env, collection, pageSize = 300) {
     const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json();
     if (!res.ok) throw new Error(data?.error?.message || `Firestore list ${collection} failed`);
-    for (const d of data.documents || []) docs.push(fromFirestoreDoc(d));
+    const batch = data.documents || [];
+    recordFirestoreRead(Math.max(1, batch.length));
+    for (const d of batch) docs.push(fromFirestoreDoc(d));
     pageToken = data.nextPageToken || "";
   } while (pageToken);
   return docs;
@@ -294,9 +297,13 @@ export async function firestoreList(env, collection, pageSize = 300) {
 export async function firestoreGet(env, docPath) {
   const token = await getGoogleAccessToken(env);
   const res = await fetch(`${firestoreBase(env)}/${docPath}`, { headers: { Authorization: `Bearer ${token}` } });
-  if (res.status === 404) return null;
+  if (res.status === 404) {
+    recordFirestoreRead(1);
+    return null;
+  }
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error?.message || `Firestore get ${docPath} failed`);
+  recordFirestoreRead(1);
   return fromFirestoreDoc(data);
 }
 
@@ -311,7 +318,9 @@ export async function firestoreGetAll(env, docPaths) {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error?.message || "Firestore batchGet failed");
-  return (Array.isArray(data) ? data : []).map((entry) => (entry.found ? fromFirestoreDoc(entry.found) : null));
+  const arr = Array.isArray(data) ? data : [];
+  recordFirestoreRead(Math.max(1, arr.length));
+  return arr.map((entry) => (entry.found ? fromFirestoreDoc(entry.found) : null));
 }
 
 export async function firestoreAdd(env, collection, obj) {
@@ -478,7 +487,9 @@ export async function firestoreRunQuery(env, collectionId, { where = [], orderBy
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data?.[0]?.error?.message || data?.error?.message || `Firestore query ${collectionId} failed`);
-  return (Array.isArray(data) ? data : []).filter((r) => r.document).map((r) => fromFirestoreDoc(r.document));
+  const rows = (Array.isArray(data) ? data : []).filter((r) => r.document).map((r) => fromFirestoreDoc(r.document));
+  recordFirestoreRead(Math.max(1, rows.length));
+  return rows;
 }
 
 export async function firestoreCount(env, collectionId, where = []) {
@@ -498,6 +509,7 @@ export async function firestoreCount(env, collectionId, where = []) {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data?.[0]?.error?.message || data?.error?.message || `Firestore count ${collectionId} failed`);
+  recordFirestoreRead(1);
   const val = data?.[0]?.result?.aggregateFields?.cnt?.integerValue;
   return Number(val || 0);
 }

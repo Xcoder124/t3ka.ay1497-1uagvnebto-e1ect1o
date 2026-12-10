@@ -1,20 +1,23 @@
 import { firestoreGet, firestoreRunQuery, firestoreSet, rtdbGet, rtdbUpdate } from "../lib/firebase.js";
 import { sanitizeInput, toMillis } from "../lib/crypto.js";
 import * as ElectionMgmt from "../lib/election-management.js";
+import { invalidateCache, memo } from "../lib/cache.js";
 import { gateMockElectionToggle, logAdminAction, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
 import { buildAssistedDeviceStatusPayload, resolveAssistedDeviceForRequest } from "./whitelist.js";
 
-export async function getUnifiedConfig(env) {
-  const [statusDoc, configDoc, rtdbStatus] = await Promise.all([
-    firestoreGet(env, "settings/electionStatus"),
-    firestoreGet(env, "settings/config"),
-    rtdbGet(env, "status").catch(() => ({}))
-  ]);
-  return ElectionMgmt.migrateLegacyConfig({
-    electionStatusDoc: statusDoc || {},
-    configDoc: configDoc || {},
-    rtdbStatus: rtdbStatus || {}
-  });
+export async function getUnifiedConfig(env, { bypassCache = false } = {}) {
+  return memo("config:unified", 30_000, async () => {
+    const [statusDoc, configDoc, rtdbStatus] = await Promise.all([
+      firestoreGet(env, "settings/electionStatus"),
+      firestoreGet(env, "settings/config"),
+      rtdbGet(env, "status").catch(() => ({}))
+    ]);
+    return ElectionMgmt.migrateLegacyConfig({
+      electionStatusDoc: statusDoc || {},
+      configDoc: configDoc || {},
+      rtdbStatus: rtdbStatus || {}
+    });
+  }, { bypass: bypassCache });
 }
 
 async function getActiveSessionCount(env) {
@@ -31,9 +34,10 @@ async function getActiveSessionCount(env) {
 
 export function registerSettingsRoutes(app) {
   app.get("/settings", async (c) => {
+    const bypass = c.req.query("refresh") === "1";
     const [unified, strictProtocols] = await Promise.all([
-      getUnifiedConfig(c.env),
-      firestoreGet(c.env, "settings/strictProtocols")
+      getUnifiedConfig(c.env, { bypassCache: bypass }),
+      memo("config:strictProtocols", 60_000, () => firestoreGet(c.env, "settings/strictProtocols"), { bypass })
     ]);
     const nowMs = Date.now();
     const lifecycle = ElectionMgmt.deriveElectionLifecycle(unified, nowMs);
@@ -68,7 +72,7 @@ export function registerSettingsRoutes(app) {
   app.get("/admin/election/state", requireAuth, requireRole("admin"), async (c) => {
     const [config, inst, activeSessionCount] = await Promise.all([
       getUnifiedConfig(c.env),
-      firestoreGet(c.env, "settings/institutionProfile"),
+      memo("config:institutionProfile", 60_000, () => firestoreGet(c.env, "settings/institutionProfile")),
       getActiveSessionCount(c.env)
     ]);
     const nowMs = Date.now();
@@ -84,7 +88,7 @@ export function registerSettingsRoutes(app) {
   });
 
   app.get("/admin/settings/institution", requireAuth, requireRole("admin"), async (c) => {
-    const doc = await firestoreGet(c.env, "settings/institutionProfile");
+    const doc = await memo("config:institutionProfile", 60_000, () => firestoreGet(c.env, "settings/institutionProfile"));
     return c.json({ success: true, ...(doc || {}) });
   });
 
@@ -101,6 +105,7 @@ export function registerSettingsRoutes(app) {
       updatedBy: u?.email || u?.uid || "admin"
     };
     await firestoreSet(c.env, "settings/institutionProfile", next);
+    invalidateCache("config:institutionProfile");
     await logAdminAction(c, "UPDATE_INSTITUTION_PROFILE", { schoolName: next.profile?.schoolName });
     return c.json({ success: true, ...next });
   });
@@ -111,7 +116,7 @@ export function registerSettingsRoutes(app) {
     if (typeof isLive !== "boolean" && typeof isPaused !== "boolean" && typeof isQueue !== "boolean") {
       return c.json({ error: "Invalid status values" }, 400);
     }
-    const current = await getUnifiedConfig(c.env);
+    const current = await getUnifiedConfig(c.env, { bypassCache: true });
     if (expectedConfigVersion != null && Number(expectedConfigVersion) !== current.configVersion) {
       return c.json({ error: "Configuration was modified by another administrator.", code: "STALE_CONFIG", currentVersion: current.configVersion }, 409);
     }
@@ -145,13 +150,14 @@ export function registerSettingsRoutes(app) {
         configVersion: nextVersion
       })
     ]);
+    invalidateCache("config:");
     await logAdminAction(c, "UPDATE_SYSTEM_STATUS", { reason: sanitizeInput(reason || "") });
     return c.json({ success: true, message: "System status updated", configVersion: nextVersion, operational: nextConfig.operational, lifecycle });
   });
 
   app.post("/admin/settings/session", requireAuth, requireRole("admin"), verifyCSRF, gateMockElectionToggle, async (c) => {
     const body = c.get("parsedBody") || (await c.req.json().catch(() => ({})));
-    const current = await getUnifiedConfig(c.env);
+    const current = await getUnifiedConfig(c.env, { bypassCache: true });
     if (body.expectedConfigVersion != null && Number(body.expectedConfigVersion) !== current.configVersion) {
       return c.json({ error: "Configuration was modified by another administrator.", code: "STALE_CONFIG", currentVersion: current.configVersion }, 409);
     }
@@ -202,6 +208,7 @@ export function registerSettingsRoutes(app) {
         configVersion: nextVersion
       })
     ]);
+    invalidateCache("config:");
     await logAdminAction(c, "SET_ELECTION_OPERATIONAL_STATE", { reason: sanitizeInput(body.reason || "") });
     return c.json({
       success: true,
@@ -214,7 +221,7 @@ export function registerSettingsRoutes(app) {
 
   app.post("/admin/settings/schedule", requireAuth, requireRole("admin"), verifyCSRF, async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const current = await getUnifiedConfig(c.env);
+    const current = await getUnifiedConfig(c.env, { bypassCache: true });
     if (body.expectedConfigVersion != null && Number(body.expectedConfigVersion) !== current.configVersion) {
       return c.json({ error: "Configuration was modified by another administrator.", code: "STALE_CONFIG", currentVersion: current.configVersion }, 409);
     }
@@ -224,7 +231,11 @@ export function registerSettingsRoutes(app) {
     const nextVersion = current.configVersion + 1;
     const nextConfig = { ...current, schedule: check.nextSchedule, configVersion: nextVersion };
     const lifecycle = ElectionMgmt.deriveElectionLifecycle(nextConfig, Date.now());
-    await firestoreSet(c.env, "settings/electionStatus", { configVersion: nextVersion, schedule: nextConfig.schedule });
+    await Promise.all([
+      firestoreSet(c.env, "settings/electionStatus", { configVersion: nextVersion, schedule: nextConfig.schedule }),
+      rtdbUpdate(c.env, "status", { configVersion: nextVersion, lifecycleState: lifecycle.state, schedule: nextConfig.schedule }).catch(() => {})
+    ]);
+    invalidateCache("config:");
     await logAdminAction(c, "UPDATE_ELECTION_SCHEDULE", { reason: sanitizeInput(body.reason || "") });
     return c.json({ success: true, configVersion: nextVersion, schedule: nextConfig.schedule, lifecycle });
   });
@@ -258,6 +269,7 @@ export function registerSettingsRoutes(app) {
     const n = Math.floor(Number(maxDevices));
     if (!Number.isFinite(n) || n < 1 || n > 60) return c.json({ error: "Maximum devices must be between 1 and 60." }, 400);
     await firestoreSet(c.env, "settings/strictProtocols", { maxDevices: n });
+    invalidateCache("config:strictProtocols");
     await logAdminAction(c, "UPDATE_STRICT_PROTOCOLS", { maxDevices: n });
     return c.json({ success: true, maxDevices: n });
   });

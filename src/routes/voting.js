@@ -30,7 +30,8 @@ import {
 } from "../lib/crypto.js";
 import * as ElectionMgmt from "../lib/election-management.js";
 import { clearResolvedAlerts, createAlert } from "../lib/alerts.js";
-import { r2PutJson } from "../lib/r2.js";
+import { r2GetJson, r2PutJson } from "../lib/r2.js";
+import { invalidateCache, memo } from "../lib/cache.js";
 import { getPublishedCandidatesPayload } from "./candidates.js";
 import { getQrKeyring } from "./qr.js";
 import { getUnifiedConfig } from "./settings.js";
@@ -402,17 +403,29 @@ export function registerVotingRoutes(app) {
     if (unifiedConfig.operational.isQueue === true) {
       postTasks.push(releaseQueueSlot(c.env, hashedLVN, grade));
     }
+    invalidateCache("dashboard:");
+    invalidateCache("receipts:");
     c.executionCtx.waitUntil(Promise.all(postTasks));
 
     return c.json({ success: true, receipt, hash: currentHash, shardId, replayed: false });
   });
 
   app.get("/dashboard", async (c) => {
-    const [aggDoc, unified] = await Promise.all([
-      firestoreGet(c.env, "aggregates/dashboard"),
+    const fastMode = c.req.query("fast") === "1";
+    const [dashboard, unified] = await Promise.all([
+      fastMode
+        ? memo("dashboard:fast", 5_000, async () => {
+            const snap = await r2GetJson(c.env, "public/results_public.json").catch(() => null);
+            if (snap) return snap;
+            const aggDoc = await firestoreGet(c.env, "aggregates/dashboard");
+            return aggDoc || (await rebuildAggregates(c.env));
+          })
+        : memo("dashboard:main", 10_000, async () => {
+            const aggDoc = await firestoreGet(c.env, "aggregates/dashboard");
+            return aggDoc || (await rebuildAggregates(c.env));
+          }),
       getUnifiedConfig(c.env)
     ]);
-    const dashboard = aggDoc || (await rebuildAggregates(c.env));
     const lifecycle = ElectionMgmt.deriveElectionLifecycle(unified, Date.now());
     const isOpenNow = lifecycle.canVoteNow === true;
     c.header("Cache-Control", "no-store");
@@ -420,6 +433,7 @@ export function registerVotingRoutes(app) {
     if (isOpenNow && c.env.PUBLIC_LIVE_RESULTS !== "true" && !(await isAdminRequest(c))) {
       return c.json({
         isLive: true,
+        fastMode,
         resultsHidden: true,
         stats: dashboard.stats || {},
         leaderboard: {},
@@ -429,6 +443,7 @@ export function registerVotingRoutes(app) {
 
     return c.json({
       isLive: isOpenNow,
+      fastMode,
       stats: dashboard.stats || {},
       leaderboard: dashboard.leaderboard || {},
       lastUpdated: dashboard.updatedAtMs ? new Date(dashboard.updatedAtMs).toISOString() : new Date().toISOString()
@@ -441,46 +456,53 @@ export function registerVotingRoutes(app) {
 
     const limit = Math.min(Math.max(parseInt(c.req.query("limit") || "50", 10), 1), 100);
     const cursor = c.req.query("cursor") || null;
+    const cursorMs = cursor ? new Date(cursor).getTime() : null;
+    const cacheKey = `receipts:page:${limit}:${Number.isFinite(cursorMs) ? cursorMs : "first"}`;
 
-    const votes = await firestoreList(c.env, "votes");
-    votes.sort((a, b) => (toMillis(a.createdAtMs || a.createdAt) || 0) - (toMillis(b.createdAtMs || b.createdAt) || 0));
+    const payload = await memo(cacheKey, 30_000, async () => {
+      const [sliceDocs, totalCount, integrityMeta] = await Promise.all([
+        firestoreRunQuery(c.env, "votes", {
+          orderBy: [["createdAtMs", "ASCENDING"]],
+          limit,
+          ...(Number.isFinite(cursorMs) ? { startAfter: [cursorMs] } : {})
+        }).catch(() => firestoreRunQuery(c.env, "votes", { limit })),
+        memo("receipts:count", 30_000, () => firestoreCount(c.env, "votes").catch(() => null)),
+        !cursor
+          ? memo("receipts:integrity", 60_000, () => firestoreGet(c.env, "_meta/last_integrity").catch(() => null))
+          : Promise.resolve(null)
+      ]);
 
-    let filtered = votes;
-    if (cursor) {
-      const cMs = new Date(cursor).getTime();
-      if (Number.isFinite(cMs)) {
-        filtered = votes.filter((v) => (toMillis(v.createdAtMs || v.createdAt) || 0) > cMs);
-      }
-    }
+      let lastTimestamp = null;
+      const receipts = sliceDocs.map((data) => {
+        const ms = toMillis(data.createdAtMs || data.createdAt);
+        const ts = ms ? new Date(ms).toISOString() : null;
+        if (ts) lastTimestamp = ts;
+        const m = maskReceipt(c.env, data.receipt);
+        return {
+          receiptMask: m.mask,
+          receiptHash: m.hash,
+          timestamp: ts,
+          blockHash: data.hash,
+          prevBlockHash: data.prevHash,
+          sequence: data.sequence
+        };
+      });
 
-    const sliceDocs = filtered.slice(0, limit);
-    let lastTimestamp = null;
-    const receipts = sliceDocs.map((data) => {
-      const ms = toMillis(data.createdAtMs || data.createdAt);
-      const ts = ms ? new Date(ms).toISOString() : null;
-      if (ts) lastTimestamp = ts;
-      const m = maskReceipt(c.env, data.receipt);
+      const chainValid = integrityMeta ? integrityMeta.chainValid === true : undefined;
       return {
-        receiptMask: m.mask,
-        receiptHash: m.hash,
-        timestamp: ts,
-        blockHash: data.hash,
-        prevBlockHash: data.prevHash,
-        sequence: data.sequence
+        receipts,
+        pageSize: receipts.length,
+        totalVerified: totalCount ?? receipts.length,
+        nextCursor: receipts.length === limit ? lastTimestamp : null,
+        chainValid,
+        pageVerified: totalCount ?? receipts.length,
+        verificationScope: !cursor ? "summary_ledger" : undefined,
+        pageIntegrity: crypto.createHash("sha256").update(JSON.stringify(receipts.map((r) => r.blockHash))).digest("hex")
       };
     });
 
-    const chainInfo = !cursor ? verifyVotesArray(votes) : null;
     c.header("Cache-Control", "no-store");
-    return c.json({
-      receipts,
-      pageSize: receipts.length,
-      nextCursor: lastTimestamp,
-      chainValid: chainInfo ? chainInfo.valid : undefined,
-      pageVerified: chainInfo ? chainInfo.totalVotes : undefined,
-      verificationScope: chainInfo ? "full_ledger" : undefined,
-      pageIntegrity: crypto.createHash("sha256").update(JSON.stringify(receipts.map((r) => r.blockHash))).digest("hex")
-    });
+    return c.json(payload);
   });
 
   app.post("/verify-receipt", async (c) => {

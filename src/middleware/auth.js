@@ -1,6 +1,7 @@
 import { getCookie } from "hono/cookie";
 import { firestoreAdd, firestoreGet, firestoreSet, verifyJwtHS256 } from "../lib/firebase.js";
 import { deriveSubkey, normalizeClientIp, timingSafeEqualString } from "../lib/crypto.js";
+import { memo, setCacheValue } from "../lib/cache.js";
 
 const PORTAL_ROLES = ["admin", "superadmin", "election_officer", "adviser", "advisor", "encoder"];
 const QR_SCAN_ASSIGNED_ROLES = new Set(["superadmin", "super", "admin", "election_officer", "adviser", "advisor"]);
@@ -19,18 +20,30 @@ export function getClientIp(c) {
   );
 }
 
-export async function isJtiRevoked(env, jti) {
+export async function isJtiRevoked(env, jti, { live = false } = {}) {
   if (!jti) return false;
-  if (env.EBOTO_CACHE) {
-    const kv = await env.EBOTO_CACHE.get(`revoked_jti:${jti}`);
-    if (kv) return true;
+  if (live) {
+    if (env.EBOTO_CACHE) {
+      const kv = await env.EBOTO_CACHE.get(`revoked_jti:${jti}`);
+      if (kv) return true;
+    }
+    const doc = await firestoreGet(env, `revoked_jtis/${encodeURIComponent(jti)}`);
+    return !!doc;
   }
-  const doc = await firestoreGet(env, `revoked_jtis/${encodeURIComponent(jti)}`);
-  return !!doc;
+  // Cache revocation check in isolate memory for 60s; super-admin actions still check live.
+  return memo(`jti_revoked:${jti}`, 60_000, async () => {
+    if (env.EBOTO_CACHE) {
+      const kv = await env.EBOTO_CACHE.get(`revoked_jti:${jti}`);
+      if (kv) return true;
+    }
+    const doc = await firestoreGet(env, `revoked_jtis/${encodeURIComponent(jti)}`);
+    return !!doc;
+  }, { scaleWithBudget: false });
 }
 
 export async function revokeJti(env, jti) {
   if (!jti) return;
+  setCacheValue(`jti_revoked:${jti}`, true, 86400_000);
   if (env.EBOTO_CACHE) await env.EBOTO_CACHE.put(`revoked_jti:${jti}`, "1", { expirationTtl: 86400 });
   await firestoreSet(env, `revoked_jtis/${encodeURIComponent(jti)}`, {
     revokedAtMs: Date.now(),
@@ -79,6 +92,9 @@ export async function requireSuperAdmin(c, next) {
   if (!user || !(role === "superadmin" || role === "super")) {
     await logSecurityEvent(c, "UNAUTHORIZED_SUPERADMIN_ACCESS", { userRole: role || "none", path: c.req.path });
     return c.json({ error: "Forbidden: Super Admin only." }, 403);
+  }
+  if (!user.jti || (await isJtiRevoked(c.env, user.jti, { live: true }))) {
+    return c.json({ error: "Session revoked." }, 401);
   }
   await next();
 }
@@ -169,14 +185,44 @@ export async function isAdminRequest(c) {
   }
 }
 
+const rlMem = new Map();
+
 export async function checkRateLimitKV(env, key, maxHits, windowSeconds) {
-  if (!env.EBOTO_CACHE) return { limited: false };
-  const bucket = Math.floor(Date.now() / (windowSeconds * 1000));
+  const now = Date.now();
+  const bucket = Math.floor(now / (windowSeconds * 1000));
   const k = `rl:${key}:${bucket}`;
-  const cur = Number((await env.EBOTO_CACHE.get(k)) || 0);
-  if (cur >= maxHits) return { limited: true, count: cur };
-  await env.EBOTO_CACHE.put(k, String(cur + 1), { expirationTtl: windowSeconds });
-  return { limited: false, count: cur + 1 };
+
+  let entry = rlMem.get(k);
+  if (!entry) {
+    // Cleanup stale entries occasionally to bound memory
+    if (rlMem.size > 5000) {
+      for (const [ek, ev] of rlMem.entries()) {
+        if (ev.expiresAt <= now) rlMem.delete(ek);
+      }
+    }
+    let blockedInKv = false;
+    if (env.EBOTO_CACHE) {
+      const kvVal = await env.EBOTO_CACHE.get(k).catch(() => null);
+      if (kvVal === "blocked") blockedInKv = true;
+    }
+    entry = { count: blockedInKv ? maxHits : 0, kvStruck: blockedInKv, expiresAt: (bucket + 1) * windowSeconds * 1000 };
+    rlMem.set(k, entry);
+  }
+
+  if (entry.count >= maxHits) {
+    if (!entry.kvStruck && env.EBOTO_CACHE) {
+      entry.kvStruck = true;
+      await env.EBOTO_CACHE.put(k, "blocked", { expirationTtl: Math.max(60, windowSeconds) }).catch(() => {});
+    }
+    return { limited: true, count: entry.count };
+  }
+
+  entry.count += 1;
+  if (entry.count >= maxHits && !entry.kvStruck && env.EBOTO_CACHE) {
+    entry.kvStruck = true;
+    await env.EBOTO_CACHE.put(k, "blocked", { expirationTtl: Math.max(60, windowSeconds) }).catch(() => {});
+  }
+  return { limited: false, count: entry.count };
 }
 
 export async function logAdminAction(c, action, meta = {}) {

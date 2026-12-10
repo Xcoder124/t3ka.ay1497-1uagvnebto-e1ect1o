@@ -12,8 +12,10 @@ import {
   createAlert,
   detectSystemHealth,
   dismissAlert,
-  getActiveAlerts
+  getActiveAlerts,
+  getAlertLogs
 } from "../lib/alerts.js";
+import { getCacheMeta, getReadMeterSnapshot, memo } from "../lib/cache.js";
 import { getClientIp, isAdminRequest, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
 import { getUnifiedConfig } from "./settings.js";
 import { rebuildAggregates } from "./voting.js";
@@ -118,9 +120,9 @@ export function registerDiagnosticsRoutes(app) {
 
   app.get("/admin/alerts/logs", requireAuth, requireRole("admin"), async (c) => {
     const limit = Math.min(200, Math.max(1, parseInt(c.req.query("limit") || "50", 10) || 50));
-    const list = await firestoreList(c.env, "alert_logs");
-    list.sort((a, b) => toMillis(b.dismissedAtMs || b.loggedAt || b.createdAt) - toMillis(a.dismissedAtMs || a.loggedAt || a.createdAt));
-    return c.json(list.slice(0, limit).map((a) => ({ ...a, id: a._docId })));
+    const bypass = c.req.query("refresh") === "1";
+    const logs = await getAlertLogs(c.env, limit, { bypassCache: bypass });
+    return c.json(logs);
   });
 
   app.get("/admin/alerts/status", requireAuth, requireRole("admin"), async (c) => {
@@ -223,13 +225,19 @@ export function registerDiagnosticsRoutes(app) {
   });
 
   app.get("/api/admin/system-health/readings", requireAuth, requireRole("admin"), async (c) => {
-    const t0 = Date.now();
+    const bypass = c.req.query("refresh") === "1";
     const [config, fsProbe, rtdbSessions, cfStatus] = await Promise.all([
-      getUnifiedConfig(c.env).catch(() => ({ operational: {} })),
-      firestoreGet(c.env, "settings/election_config").then(() => ({ ok: true, ms: Date.now() - t0 })).catch(() => ({ ok: false, ms: Date.now() - t0 })),
+      getUnifiedConfig(c.env, { bypassCache: bypass }).catch(() => ({ operational: {} })),
+      memo("health:fs_probe", 60_000, async () => {
+        const t0 = Date.now();
+        return firestoreGet(c.env, "settings/electionStatus")
+          .then(() => ({ ok: true, ms: Date.now() - t0 }))
+          .catch(() => ({ ok: false, ms: Date.now() - t0 }));
+      }, { bypass }),
       rtdbGet(c.env, "activeSessions").catch(() => null),
       getCloudflareProviderStatus(c.env)
     ]);
+    const readMeter = getReadMeterSnapshot();
 
     const oneHourAgo = Date.now() - 3600_000;
     const recent = requestLog.filter((r) => r.ts >= oneHourAgo);
@@ -265,7 +273,8 @@ export function registerDiagnosticsRoutes(app) {
       providers: {
         cloudflare: cfStatus,
         r2: { indicator: c.env.BACKUP_BUCKET ? "none" : "major", description: c.env.BACKUP_BUCKET ? "Bound" : "Unbound" }
-      }
+      },
+      readMeter
     });
   });
 
@@ -289,9 +298,10 @@ export function registerDiagnosticsRoutes(app) {
       .sort((a, b) => b.avgMs - a.avgMs)
       .slice(0, 6);
 
+    const bypass = c.req.query("refresh") === "1";
     const [activeAlerts, alertLogs] = await Promise.all([
-      getActiveAlerts(c.env).catch(() => []),
-      firestoreList(c.env, "alert_logs").catch(() => [])
+      getActiveAlerts(c.env, { bypassCache: bypass }).catch(() => []),
+      getAlertLogs(c.env, 30, { bypassCache: bypass }).catch(() => [])
     ]);
 
     const notifications = [
@@ -319,8 +329,15 @@ export function registerDiagnosticsRoutes(app) {
     return c.json({
       api: { successRatePct, avgReplyMs, requestsLastHour: total, slowest },
       failed: failedRequests.slice(-25),
-      notifications
+      notifications,
+      readMeter: getReadMeterSnapshot(),
+      updatedAtMs: Date.now()
     });
+  });
+
+  app.get("/api/admin/read-meter", requireAuth, requireRole("admin"), (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json(getReadMeterSnapshot());
   });
 
   app.get("/api/admin/firebase-usage", requireAuth, requireRole("admin"), async (c) => {
