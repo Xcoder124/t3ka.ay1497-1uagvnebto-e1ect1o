@@ -1,4 +1,15 @@
 import { recordFirestoreRead } from "./cache.js";
+
+function makeFirestoreError(status, data, fallbackMsg) {
+  const msg = data?.[0]?.error?.message || data?.error?.message || fallbackMsg;
+  const errStatus = String(data?.[0]?.error?.status || data?.error?.status || "");
+  const err = new Error(msg);
+  if (status === 429 || errStatus === "RESOURCE_EXHAUSTED" || /quota\s*exceeded|resource_exhausted/i.test(String(msg))) {
+    err.code = "QUOTA_EXCEEDED";
+    err.httpStatus = 503;
+  }
+  return err;
+}
 // Zero-dependency Firebase REST + Web Crypto helper for Cloudflare Workers
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -285,7 +296,7 @@ export async function firestoreList(env, collection, pageSize = 300) {
     const url = `${firestoreBase(env)}/${collection}?pageSize=${pageSize}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
     const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json();
-    if (!res.ok) throw new Error(data?.error?.message || `Firestore list ${collection} failed`);
+    if (!res.ok) throw makeFirestoreError(res.status, data, `Firestore list ${collection} failed`);
     const batch = data.documents || [];
     recordFirestoreRead(Math.max(1, batch.length));
     for (const d of batch) docs.push(fromFirestoreDoc(d));
@@ -302,7 +313,7 @@ export async function firestoreGet(env, docPath) {
     return null;
   }
   const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || `Firestore get ${docPath} failed`);
+  if (!res.ok) throw makeFirestoreError(res.status, data, `Firestore get ${docPath} failed`);
   recordFirestoreRead(1);
   return fromFirestoreDoc(data);
 }
@@ -317,7 +328,7 @@ export async function firestoreGetAll(env, docPaths) {
     body: JSON.stringify({ documents: docPaths.map((p) => firestoreDocName(env, p)) })
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || "Firestore batchGet failed");
+  if (!res.ok) throw makeFirestoreError(res.status, data, "Firestore batchGet failed");
   const arr = Array.isArray(data) ? data : [];
   recordFirestoreRead(Math.max(1, arr.length));
   return arr.map((entry) => (entry.found ? fromFirestoreDoc(entry.found) : null));
@@ -486,7 +497,7 @@ export async function firestoreRunQuery(env, collectionId, { where = [], orderBy
     body: JSON.stringify({ structuredQuery })
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data?.[0]?.error?.message || data?.error?.message || `Firestore query ${collectionId} failed`);
+  if (!res.ok) throw makeFirestoreError(res.status, data, `Firestore query ${collectionId} failed`);
   const rows = (Array.isArray(data) ? data : []).filter((r) => r.document).map((r) => fromFirestoreDoc(r.document));
   recordFirestoreRead(Math.max(1, rows.length));
   return rows;
@@ -508,7 +519,7 @@ export async function firestoreCount(env, collectionId, where = []) {
     })
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data?.[0]?.error?.message || data?.error?.message || `Firestore count ${collectionId} failed`);
+  if (!res.ok) throw makeFirestoreError(res.status, data, `Firestore count ${collectionId} failed`);
   recordFirestoreRead(1);
   const val = data?.[0]?.result?.aggregateFields?.cnt?.integerValue;
   return Number(val || 0);
