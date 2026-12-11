@@ -15,7 +15,7 @@ import {
   getActiveAlerts,
   getAlertLogs
 } from "../lib/alerts.js";
-import { getCacheMeta, getReadMeterSnapshot, memo } from "../lib/cache.js";
+import { getCacheMeta, getReadMeterSnapshot, isQuotaExhausted, markQuotaExhausted, memo } from "../lib/cache.js";
 import { getClientIp, isAdminRequest, requireAuth, requireRole, verifyCSRF } from "../middleware/auth.js";
 import { getUnifiedConfig } from "./settings.js";
 import { rebuildAggregates } from "./voting.js";
@@ -105,6 +105,33 @@ async function queryCloudMonitoringMetric(token, projectId, filter, startTime, e
 }
 
 export function registerDiagnosticsRoutes(app) {
+  app.get("/api/system/quota-status", async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (isQuotaExhausted()) {
+      return c.json({
+        quotaExceeded: true,
+        code: "QUOTA_EXCEEDED",
+        error: "Database daily quota reached. Service will resume after the 4:00 PM PHT quota reset."
+      }, 503);
+    }
+    try {
+      await memo("health:quota_probe", 60_000, () => firestoreGet(c.env, "settings/electionStatus"), {
+        allowStaleOnEmergency: false
+      });
+      return c.json({ quotaExceeded: false });
+    } catch (err) {
+      if (err?.code === "QUOTA_EXCEEDED" || /quota\s*exceeded|resource_exhausted/i.test(String(err?.message || ""))) {
+        markQuotaExhausted(60_000);
+        return c.json({
+          quotaExceeded: true,
+          code: "QUOTA_EXCEEDED",
+          error: "Database daily quota reached. Service will resume after the 4:00 PM PHT quota reset."
+        }, 503);
+      }
+      return c.json({ quotaExceeded: false });
+    }
+  });
+
   app.get("/api/system/health", async (c) => {
     if (!(await isAdminRequest(c))) {
       return c.json({ status: "ok", runtime: "cloudflare-workers", time: new Date().toISOString() });

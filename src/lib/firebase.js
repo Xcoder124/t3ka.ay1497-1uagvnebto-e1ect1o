@@ -1,4 +1,4 @@
-import { recordFirestoreRead } from "./cache.js";
+import { markQuotaExhausted, recordFirestoreRead } from "./cache.js";
 
 function makeFirestoreError(status, data, fallbackMsg) {
   const msg = data?.[0]?.error?.message || data?.error?.message || fallbackMsg;
@@ -7,6 +7,7 @@ function makeFirestoreError(status, data, fallbackMsg) {
   if (status === 429 || errStatus === "RESOURCE_EXHAUSTED" || /quota\s*exceeded|resource_exhausted/i.test(String(msg))) {
     err.code = "QUOTA_EXCEEDED";
     err.httpStatus = 503;
+    markQuotaExhausted(60_000);
   }
   return err;
 }

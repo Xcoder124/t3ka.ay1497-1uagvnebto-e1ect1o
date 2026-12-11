@@ -153,3 +153,13 @@ export function invalidateCache(prefixOrKey) {
     if (k.startsWith(prefixOrKey)) cacheMap.delete(k);
   }
 }
+
+let quotaExhaustedUntilMs = 0;
+
+export function markQuotaExhausted(ttlMs = 60_000) {
+  quotaExhaustedUntilMs = Math.max(quotaExhaustedUntilMs, Date.now() + ttlMs);
+}
+
+export function isQuotaExhausted() {
+  return Date.now() < quotaExhaustedUntilMs;
+}
